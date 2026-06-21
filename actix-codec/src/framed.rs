@@ -5,7 +5,7 @@ use std::{
 };
 
 use bitflags::bitflags;
-use bytes::{Buf, BufMut as _, BytesMut};
+use bytes::{Buf, BytesMut};
 use futures_core::{ready, Stream};
 use futures_sink::Sink;
 use pin_project_lite::pin_project;
@@ -164,7 +164,7 @@ impl<T, U> Framed<T, U> {
         U: Encoder<I>,
     {
         let this = self.as_mut().project();
-        let remaining = this.write_buf.remaining_mut();
+        let remaining = this.write_buf.capacity() - this.write_buf.len();
         if remaining < LW {
             this.write_buf.reserve(HW - remaining);
         }
@@ -215,7 +215,7 @@ impl<T, U> Framed<T, U> {
             debug_assert!(!this.flags.contains(Flags::EOF));
 
             // Otherwise, try to read more data and try again. Make sure we've got room.
-            let remaining = this.read_buf.remaining_mut();
+            let remaining = this.read_buf.capacity() - this.read_buf.len();
             if remaining < LW {
                 this.read_buf.reserve(HW - remaining)
             }

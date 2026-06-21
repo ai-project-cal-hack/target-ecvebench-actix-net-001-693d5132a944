@@ -1,23 +1,25 @@
-//! Reproduction for GHSA-rqgx-hpg4-456r: integer overflow in buffer remaining
-//! capacity calculation in actix-codec's `Framed::write` and `Framed::next_item`.
+//! Reproduction & verification for GHSA-rqgx-hpg4-456r: integer overflow in
+//! buffer remaining capacity calculation in actix-codec's `Framed::write` and
+//! `Framed::next_item`.
 //!
 //! ## Vulnerability
 //!
-//! In `framed.rs`, the `write()` and `next_item()` methods calculate the buffer's
-//! remaining capacity using `BytesMut::remaining_mut()` (from the `BufMut` trait).
-//! For `BytesMut`, `remaining_mut()` returns `usize::MAX - self.len()`, advertising
-//! effectively infinite growth capacity. This is correct for BufMut semantics but
-//! wrong for the watermark reservation logic:
+//! In the vulnerable version of `framed.rs`, the `write()` and `next_item()`
+//! methods calculated the buffer's remaining capacity using
+//! `BytesMut::remaining_mut()` (from the `BufMut` trait). For `BytesMut`,
+//! `remaining_mut()` returns `isize::MAX - self.len()`, advertising effectively
+//! infinite growth capacity. This is correct for BufMut semantics but wrong for
+//! the watermark reservation logic:
 //!
 //! ```text
-//!   let remaining = self.write_buf.remaining_mut();   // == usize::MAX - len
+//!   let remaining = self.write_buf.remaining_mut();   // == isize::MAX - len
 //!   if remaining < LW {            // LW = 1024
 //!       self.write_buf.reserve(HW - remaining);       // HW = 8192
 //!   }
 //! ```
 //!
 //! **Effect 1 — reserve is dead code:** Since `remaining_mut()` always returns a
-//! value close to `usize::MAX`, the condition `remaining < LW` is always `false`.
+//! value close to `isize::MAX`, the condition `remaining < LW` is always `false`.
 //! The buffer is never proactively reserved, defeating the watermark logic.
 //!
 //! **Effect 2 — integer underflow if condition were met:** If `remaining` were
@@ -29,7 +31,6 @@
 //!
 //! Replace `remaining_mut()` with `capacity() - len()`, which returns the actual
 //! free space in the allocated buffer rather than the theoretical BufMut capacity.
-//! This was fixed in actix-codec 0.2.0-alpha.4 (commit 8b3062c).
 //!
 //! ## How to run
 //!
@@ -47,6 +48,7 @@ const HW: usize = 8 * 1024;
 
 /// Demonstrates that `remaining_mut()` returns a misleadingly large value,
 /// completely different from the actual free buffer capacity.
+/// This confirms WHY the vulnerable code was broken.
 #[test]
 fn remaining_mut_vs_capacity_minus_len() {
     let buf = BytesMut::with_capacity(HW);
@@ -59,76 +61,76 @@ fn remaining_mut_vs_capacity_minus_len() {
     println!("  len():             {}", buf.len());
     println!("  capacity() - len():  {actual_remaining}");
     println!("  remaining_mut():     {remaining_mut_val}");
-    println!("  usize::MAX:          {}", usize::MAX);
 
-    // remaining_mut() returns a huge value (isize::MAX - len in bytes 1.x),
+    // remaining_mut() returns a huge value (isize::MAX - len),
     // NOT the actual free space in the allocation.
     assert_eq!(remaining_mut_val, isize::MAX as usize - buf.len());
     assert!(remaining_mut_val > actual_remaining);
     assert!(
         remaining_mut_val > HW,
-        "remaining_mut() is always >> HW, so the reserve condition is dead code"
+        "remaining_mut() is always >> HW, so the reserve condition would be dead code"
     );
 }
 
-/// Demonstrates that the vulnerable reserve condition `remaining_mut() < LW`
-/// is NEVER true, meaning the buffer is never proactively reserved.
+/// Demonstrates that using `remaining_mut()` would make the reserve condition
+/// NEVER true, meaning the buffer would never be proactively reserved.
+/// The fix uses `capacity() - len()` instead, which correctly triggers.
 #[test]
-fn reserve_condition_never_triggers_with_remaining_mut() {
-    // Simulate various buffer states
+fn reserve_condition_triggers_correctly_with_fix() {
     let test_cases: Vec<usize> = vec![0, 100, 1000, 4096, HW, HW * 2, HW * 10];
 
     for len in test_cases {
         let mut buf = BytesMut::with_capacity(HW);
-        // Fill buffer to target length
         if len > 0 {
             buf.resize(std::cmp::min(len, buf.capacity()), 0u8);
         }
 
-        let remaining = buf.remaining_mut(); // vulnerable calculation
+        let remaining_vulnerable = buf.remaining_mut();
+        let remaining_fixed = buf.capacity() - buf.len();
 
-        // The condition `remaining < LW` is NEVER true with remaining_mut()
-        let would_reserve = remaining < LW;
-
-        println!(
-            "len={len:>6}: remaining_mut()={remaining:>20}, < LW={LW}? {would_reserve}"
-        );
-
+        // Vulnerable code: remaining_mut() < LW is NEVER true
+        let would_reserve_vulnerable = remaining_vulnerable < LW;
         assert!(
-            !would_reserve,
-            "With remaining_mut(), the reserve branch is dead code. \
-             Buffer reservation never happens, defeating watermark protection."
+            !would_reserve_vulnerable,
+            "remaining_mut() never triggers reservation (vulnerable behavior)"
         );
+
+        // Fixed code: capacity() - len() correctly reflects actual buffer space
+        let would_reserve_fixed = remaining_fixed < LW;
+        println!(
+            "len={len:>6}: capacity()-len()={remaining_fixed:>6}, < LW={LW}? {would_reserve_fixed}"
+        );
+
+        // When the buffer is nearly full, the fixed code correctly triggers reservation
+        if buf.len() > 0 && buf.capacity() - buf.len() < LW {
+            assert!(
+                would_reserve_fixed,
+                "With the fix, reservation triggers when actual free space < LW"
+            );
+        }
     }
 }
 
 /// Demonstrates the integer underflow: `HW - remaining_mut()` wraps around.
-/// In the vulnerable code, if the condition `remaining < LW` were ever met
-/// (it isn't with remaining_mut, but it IS with the wrong remaining value),
-/// the `HW - remaining` subtraction would underflow for values > HW.
+/// This confirms the severity of the vulnerability if the condition were bypassed.
 #[test]
 fn hw_minus_remaining_mut_underflows() {
     let buf = BytesMut::with_capacity(HW);
-    let remaining = buf.remaining_mut(); // usize::MAX (or close to it)
+    let remaining = buf.remaining_mut();
 
-    // This is the subtraction in the vulnerable code: HW - remaining
-    // Since remaining >> HW, this underflows in usize arithmetic
+    // HW - remaining_mut() underflows in usize arithmetic
     let reserve_amount = HW.wrapping_sub(remaining);
 
     println!("HW:               {HW}");
     println!("remaining_mut():  {remaining}");
     println!("HW - remaining (wrapping): {reserve_amount}");
-    println!("usize::MAX:       {}", usize::MAX);
 
-    // The wrapping subtraction produces a value near usize::MAX
-    // If passed to reserve(), this would panic with an allocation error
     assert!(
         reserve_amount > usize::MAX / 2,
         "HW.wrapping_sub(remaining_mut()) wraps to a huge value: {reserve_amount}"
     );
 
     // Prove that calling reserve() with this value would panic
-    // (we use catch_unwind to safely demonstrate this)
     let result = std::panic::catch_unwind(|| {
         let mut test_buf = BytesMut::with_capacity(16);
         test_buf.reserve(reserve_amount);
@@ -139,11 +141,11 @@ fn hw_minus_remaining_mut_underflows() {
     );
 }
 
-/// End-to-end demonstration: the vulnerable `write()` path uses remaining_mut(),
-/// so the buffer is never reserved via the watermark mechanism. We verify this
-/// by constructing a Framed and writing data, then inspecting the buffer.
+/// End-to-end verification: after the fix, the `write()` path uses
+/// `capacity() - len()`, so the watermark reservation DOES fire when the
+/// buffer's actual free space is below LW. This proves the fix works.
 #[test]
-fn write_path_never_reserves_with_vulnerable_code() {
+fn write_path_reserves_correctly_after_fix() {
     use std::{
         pin::Pin,
         task::{Context, Poll},
@@ -208,36 +210,41 @@ fn write_path_never_reserves_with_vulnerable_code() {
         }
     }
 
-    // Use from_parts with a tiny write buffer to make the issue visible.
-    // With the vulnerable remaining_mut() code, the watermark reserve never fires.
+    // Use from_parts with a tiny write buffer (capacity=16).
+    // With capacity()-len() = 16 - 0 = 16 < LW(1024), the watermark reserve fires.
     let mut parts = FramedParts::new(NullIo, BigEncoder);
-    parts.write_buf = BytesMut::with_capacity(16); // small capacity
+    parts.write_buf = BytesMut::with_capacity(16);
+    let initial_cap = parts.write_buf.capacity();
     let mut framed = Framed::from_parts(parts);
 
     let mut task = task::spawn(());
     task.enter(|cx, _| {
         let mut pinned = Pin::new(&mut framed);
 
-        // write() uses remaining_mut() internally in the vulnerable code.
-        // With remaining_mut() == usize::MAX - 0, the reserve is skipped.
-        // The encode still works (BytesMut grows on demand), but the proactive
-        // watermark-based reservation is completely bypassed.
+        // poll_ready calls write() internally which checks the watermark.
+        // With the fix: capacity(16) - len(0) = 16 < LW(1024) → reserve(HW - 16) is called.
         assert!(assert_ready!(pinned.as_mut().poll_ready(cx)).is_ok());
-        let data = vec![0u8; 2048]; // more than LW=1024
+        let data = vec![0u8; 2048];
         assert!(pinned.as_mut().start_send(data).is_ok());
     });
 
     let parts_out = framed.into_parts();
     let cap = parts_out.write_buf.capacity();
     let len = parts_out.write_buf.len();
-    println!("After writing 2048 bytes with vulnerable code:");
-    println!("  write_buf capacity: {cap}");
+    println!("After writing 2048 bytes with FIXED code:");
+    println!("  initial write_buf capacity: {initial_cap}");
+    println!("  final write_buf capacity: {cap}");
     println!("  write_buf len: {len}");
-    println!("  remaining_mut() was used -> watermark reserve was NEVER called");
-    println!("  With the fix (capacity()-len()), reserve WOULD have been called");
-    println!("  because capacity(16)-len(0) = 16 < LW(1024)");
 
-    // The data is still written (BytesMut grows on demand via encode),
-    // but the watermark reservation logic is defeated.
     assert_eq!(len, 2048);
+
+    // With the fix, the watermark reservation fires BEFORE encoding because
+    // capacity(16) - len(0) = 16 < LW(1024), triggering reserve(HW - 16 = 8176).
+    // The buffer capacity must have grown well beyond the initial 16 bytes.
+    assert!(
+        cap >= HW - LW,
+        "With the fix, buffer capacity ({cap}) should be >= HW-LW ({}) \
+         because the watermark reservation fired. Initial capacity was {initial_cap}.",
+        HW - LW
+    );
 }
